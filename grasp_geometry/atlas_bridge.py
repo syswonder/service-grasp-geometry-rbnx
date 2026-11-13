@@ -231,6 +231,7 @@ def _locate_impl(target: str, box_text: str) -> dict:
 def _failure(message: str, request_id: str = "") -> dict:
     payload = {"ok": False, "why": message, "request_id": request_id}
     return {"success": False, "message": message,
+            "snapshot_id": "", "best_index": -1,
             "result_json": json.dumps(payload, ensure_ascii=False, default=_json_default)}
 
 
@@ -447,10 +448,11 @@ def locate_batch_mcp(request: LocateBatch_Request) -> LocateBatch_Response:
     一张都没看清时 success=false，不会拿别的帧凑——调用方该如实报"没看到"。
     """
     result = _locate_batch_impl(request.target, request.snapshot_ids, request.max_images)
-    return LocateBatch_Response(success=result["success"], message=result["message"],
-                                result_json=result["result_json"],
-                                snapshot_id=result["snapshot_id"],
-                                best_index=result["best_index"])
+    return LocateBatch_Response(success=result.get("success", False),
+                                message=result.get("message", ""),
+                                result_json=result.get("result_json", "{}"),
+                                snapshot_id=result.get("snapshot_id", ""),
+                                best_index=result.get("best_index", -1))
 
 
 @service.grpc(LOCATE_BATCH_ID)
@@ -459,10 +461,11 @@ def locate_batch_grpc(request, context):             # noqa: ARG001 —— gRPC 
     from grasp_geometry_pb2 import LocateBatch_Response as PbLocateBatchResponse
 
     result = _locate_batch_impl(request.target, request.snapshot_ids, request.max_images)
-    return PbLocateBatchResponse(success=result["success"], message=result["message"],
-                                 result_json=result["result_json"],
-                                 snapshot_id=result["snapshot_id"],
-                                 best_index=result["best_index"])
+    return PbLocateBatchResponse(success=result.get("success", False),
+                                 message=result.get("message", ""),
+                                 result_json=result.get("result_json", "{}"),
+                                 snapshot_id=result.get("snapshot_id", ""),
+                                 best_index=result.get("best_index", -1))
 
 
 # ─────────────────────────────────────────────────────────── 留档
