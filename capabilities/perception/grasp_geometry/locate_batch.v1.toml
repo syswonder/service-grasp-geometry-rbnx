@@ -1,0 +1,13 @@
+# robonix/service/perception/grasp_geometry/locate_batch — 多帧批量问 VLM，再量被选中的那一帧。
+#
+# 与 locate 的分工：locate = 量"现在这一帧"，一眼一回、可以早停；locate_batch = 量
+# "刚才钉住的那一串帧"，一次 VLM 请求带多张图，回答"哪一帧看得最清楚 + 框在哪"，
+# 然后只对那一帧跑深度几何。帧要先由 capture 钉住。
+[contract]
+id      = "robonix/service/perception/grasp_geometry/locate_batch"
+version = "1"
+kind    = "service"
+idl     = "grasp_geometry/srv/LocateBatch.srv"
+
+[mode]
+type = "rpc"

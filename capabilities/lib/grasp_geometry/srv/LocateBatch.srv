@@ -1,0 +1,24 @@
+# robonix/service/perception/grasp_geometry/locate_batch — 多帧一次问 VLM，再挑出最好的一帧量几何。
+#
+# 与 locate 的区别只有"看几帧、怎么问"：locate 每次只量最新一帧；本能力拿一串 capture
+# 钉住的帧，**一次请求带多张图**问 VLM"哪一张看得最清楚"，然后只对那张跑深度几何。
+# 好处是 N 张图的推理只花一次往返；代价是必须先走完所有观察位才能发请求（不能早停）。
+string target
+
+# capture 返回的 snapshot_id 列表，JSON 字符串：`["ab12", "cd34", ...]`。顺序即优先级。
+string snapshot_ids
+
+# 最多送几张给 VLM（服务另有硬上限 8）。<=0 用默认 6。
+int32 max_images
+---
+# 批量里是否至少有一帧量出来了。
+bool success
+string message
+
+# 几何结果 JSON（相机系，字段同 locate），另加：
+#   batch: {index, snapshot_id, tried, vlm_ms, vlm_raw}
+string result_json
+
+# 被选中的那一帧 id / 下标（-1 表示没有）。
+string snapshot_id
+int32 best_index

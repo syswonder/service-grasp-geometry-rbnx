@@ -25,6 +25,7 @@ import threading
 import time
 import traceback
 import uuid
+from collections import OrderedDict
 from pathlib import Path
 
 import cv2
@@ -32,7 +33,9 @@ import numpy as np
 
 from robonix_api import ATLAS, Err, Ok, Service
 
-from grasp_geometry_mcp import Locate_Request, Locate_Response
+from grasp_geometry_mcp import (Capture_Request, Capture_Response,
+                                LocateBatch_Request, LocateBatch_Response,
+                                Locate_Request, Locate_Response)
 
 from .camera import CameraFeed, FrameUnavailable
 from .config import Config
@@ -43,6 +46,8 @@ log = logging.getLogger("grasp_geometry")
 
 NAMESPACE = "robonix/service/perception/grasp_geometry"
 LOCATE_ID = NAMESPACE + "/locate"
+CAPTURE_ID = NAMESPACE + "/capture"
+LOCATE_BATCH_ID = NAMESPACE + "/locate_batch"
 
 service = Service(id="grasp_geometry", namespace=NAMESPACE)
 
@@ -58,6 +63,14 @@ class _Runtime:
     started: bool = False
     locate_lock: threading.Lock = threading.Lock()
     init_lock: threading.Lock = threading.Lock()
+    # 批量测量用：capture 钉住的帧（RGB-D 原帧），FIFO，最多 _MAX_SNAPSHOTS 帧。
+    snapshots: "OrderedDict[str, dict]" = OrderedDict()
+    snapshots_lock: threading.Lock = threading.Lock()
+
+
+_MAX_SNAPSHOTS = 16
+_DEFAULT_BATCH_IMAGES = 6
+_MAX_BATCH_IMAGES = 8
 
 
 _state = _Runtime()
@@ -221,6 +234,149 @@ def _failure(message: str, request_id: str = "") -> dict:
             "result_json": json.dumps(payload, ensure_ascii=False, default=_json_default)}
 
 
+# ─────────────────────────────────────────────────────────── capture / locate_batch
+#
+# 批量测量的分工：技能每走一个观察位就 capture 一次（把"此刻最新的 RGB-D"复制一份钉住），
+# 全部走完再 locate_batch 一次请求带多张图问 VLM"哪张最清楚"，然后只对那张跑深度几何。
+# 帧存在服务进程内存里，不落盘到调用方；服务重启就没了（调用方拿不到帧是硬错误，不兜底）。
+
+
+def _capture_impl(label: str) -> dict:
+    """钉住当前最新一帧，回 snapshot_id。"""
+    if _state.config is None or not _state.started:
+        return _failure("服务还没初始化（没有收到 CMD_INIT）")
+    try:
+        rgb, depth, frame_id = _state.camera.latest()
+    except FrameUnavailable as error:
+        return _failure(f"钉不住帧：{error}")
+
+    snapshot_id = uuid.uuid4().hex[:10]
+    captured_at = time.monotonic()
+    with _state.snapshots_lock:
+        _state.snapshots[snapshot_id] = {
+            "rgb": np.array(rgb, copy=True),
+            "depth": np.array(depth, copy=True),
+            "frame_id": frame_id,
+            "captured_at": captured_at,
+            "label": (label or "").strip(),
+        }
+        while len(_state.snapshots) > _MAX_SNAPSHOTS:
+            _state.snapshots.popitem(last=False)
+
+    log.info("→ capture %s（%s）：%dx%d frame_id=%s",
+             snapshot_id, (label or "-"), rgb.shape[1], rgb.shape[0], frame_id)
+    payload = {"ok": True, "snapshot_id": snapshot_id, "frame_id": frame_id,
+               "captured_at": round(captured_at, 3), "label": (label or "").strip()}
+    return {"success": True, "message": "", "snapshot_id": snapshot_id,
+            "frame_id": frame_id, "captured_at": "%.3f" % captured_at,
+            "result_json": json.dumps(payload, ensure_ascii=False, default=_json_default)}
+
+
+def _locate_batch_impl(target: str, snapshot_ids_text: str, max_images: int) -> dict:
+    """多帧一次问 VLM，挑出最好的一帧，再对它跑一次深度几何。"""
+    config = _state.config
+    if config is None or not _state.started:
+        return _failure("服务还没初始化（没有收到 CMD_INIT）")
+
+    try:
+        raw_ids = json.loads(snapshot_ids_text or "[]")
+    except json.JSONDecodeError as error:
+        return _failure(f"snapshot_ids 不是合法 JSON 列表：{error}")
+    if not isinstance(raw_ids, list) or not raw_ids:
+        return _failure("snapshot_ids 要是非空的字符串列表（先调 capture 钉帧）")
+    ids = [str(v) for v in raw_ids]
+
+    with _state.snapshots_lock:
+        shots = [(sid, _state.snapshots.get(sid)) for sid in ids]
+    missing = [sid for sid, shot in shots if shot is None]
+    if missing:
+        return _failure(f"这些 snapshot 不存在或已被挤掉（最多留 {_MAX_SNAPSHOTS} 帧）：{missing}")
+    shots = [(sid, shot) for sid, shot in shots if shot is not None]
+
+    limit = int(max_images) if int(max_images) > 0 else _DEFAULT_BATCH_IMAGES
+    limit = max(1, min(_MAX_BATCH_IMAGES, limit))
+    shots = shots[:limit]
+
+    target = (target or "").strip()
+    if not target:
+        return _failure("请求非法：批量检测必须给 target（没有 box 直通模式）")
+    if not (config.vlm_base_url and config.vlm_api_key and config.vlm_model):
+        return _failure("VLM 凭据不全（config.vlm_base_url/vlm_api_key/vlm_model）")
+
+    if not _state.locate_lock.acquire(blocking=False):
+        return _failure("上一次 locate/locate_batch 还没处理完（服务一次只处理一个请求）")
+    try:
+        started = time.monotonic()
+        detector = VlmDetector(
+            name=target, base_url=config.vlm_base_url, api_key=config.vlm_api_key,
+            model=config.vlm_model, timeout_s=config.vlm_timeout_s)
+        images = [shot["rgb"] for _, shot in shots]
+        try:
+            found = detector.detect_multi(images)
+        except Exception as error:                   # noqa: BLE001 —— 送检失败要如实报
+            log.error("→ 批量检测抛异常：%s: %s", type(error).__name__, error)
+            return _failure(f"{type(error).__name__}: {error}")
+        vlm_ms = (time.monotonic() - started) * 1000.0
+
+        if found is None:
+            why = "批量看了 %d 张都没找到目标" % len(images)
+            log.warning("→ 批量检测失败：%s", why)
+            payload = {"ok": False, "why": why, "tried": len(images),
+                       "vlm_ms": round(vlm_ms, 1),
+                       "vlm_raw": detector.diagnostics().get("parsed")}
+            return {"success": False, "message": why, "snapshot_id": "", "best_index": -1,
+                    "result_json": json.dumps(payload, ensure_ascii=False, default=_json_default)}
+
+        index = int(found["index"])
+        snapshot_id, shot = shots[index]
+        sink: dict = {}
+        measured = locate_core(
+            rgb=shot["rgb"], depth=shot["depth"],
+            camera_matrix=np.asarray(config.camera_matrix, dtype=float),
+            dist_coeffs=np.asarray(config.dist_coeffs, dtype=float),
+            target=target, box=list(found["bbox"]), detector=None,
+            top_point_source=config.top_point_source,
+            debug_sink=sink,
+        )
+        elapsed_ms = (time.monotonic() - started) * 1000.0
+        request_id = uuid.uuid4().hex[:12]
+
+        if not measured.get("ok"):
+            why = str(measured.get("why") or "选中那一帧没量出来")
+            measured["batch"] = {"index": index, "snapshot_id": snapshot_id,
+                                 "tried": len(images), "vlm_ms": round(vlm_ms, 1),
+                                 "vlm": detector.diagnostics().get("parsed")}
+            _write_artifacts(request_id, config, shot["rgb"], shot["depth"], target,
+                             list(found["bbox"]), result=measured, detector=detector)
+            log.warning("→ %s 批量选中第 %d 帧（%s）但没量出来：%s（%.0f ms）",
+                        request_id, index, snapshot_id, why, elapsed_ms)
+            return {"success": False, "message": why, "snapshot_id": snapshot_id,
+                    "best_index": index,
+                    "result_json": json.dumps(measured, ensure_ascii=False,
+                                              default=_json_default)}
+
+        payload = dict(measured)
+        payload["frame_id"] = shot["frame_id"] or config.frame_id
+        payload["request_id"] = request_id
+        payload["elapsed_ms"] = round(elapsed_ms, 1)
+        payload["frame_shape"] = {"rgb": list(shot["rgb"].shape),
+                                  "depth": list(shot["depth"].shape)}
+        payload["batch"] = {"index": index, "snapshot_id": snapshot_id,
+                            "tried": len(images), "vlm_ms": round(vlm_ms, 1),
+                            "vlm": detector.diagnostics().get("parsed")}
+        _write_artifacts(request_id, config, shot["rgb"], shot["depth"], target,
+                         list(found["bbox"]), result=payload, detector=detector)
+        log.info("→ %s ok（批量 %d 张选中第 %d 帧 %s）顶面=%s 宽=%s 用时=%.0fms",
+                 request_id, len(images), index, snapshot_id,
+                 _fmt_point(payload.get("top_point")), payload.get("footprint_width"),
+                 elapsed_ms)
+        return {"success": True, "message": "", "snapshot_id": snapshot_id,
+                "best_index": index,
+                "result_json": json.dumps(payload, ensure_ascii=False, default=_json_default)}
+    finally:
+        _state.locate_lock.release()
+
+
 # ─────────────────────────────────────────────────────────── 能力面
 
 
@@ -251,6 +407,62 @@ def locate_grpc(request, context):                   # noqa: ARG001 —— gRPC 
     return PbLocateResponse(success=result["success"],
                             message=result["message"],
                             result_json=result["result_json"])
+
+
+# ─────────────────────────────────────────────────────────── 批量能力面
+
+
+@service.mcp(CAPTURE_ID)
+def capture_mcp(request: Capture_Request) -> Capture_Response:
+    """把"此刻最新的 RGB-D"钉住存进服务内存，返回 snapshot_id。
+
+    批量测量的第一步：技能每走完一个观察位就调一次（`label` 只是给人看的记号），
+    六个位走完再调 `locate_batch` 把这一串帧一次送 VLM。最多留 16 帧，超出按 FIFO
+    挤掉最旧的；服务重启后帧就没了。
+    """
+    result = _capture_impl(request.label)
+    return Capture_Response(success=result["success"], message=result["message"],
+                            snapshot_id=result["snapshot_id"], frame_id=result["frame_id"],
+                            captured_at=result["captured_at"])
+
+
+@service.grpc(CAPTURE_ID)
+def capture_grpc(request, context):                  # noqa: ARG001 —— gRPC 约定
+    """同 capture_mcp，gRPC 传输。"""
+    from grasp_geometry_pb2 import Capture_Response as PbCaptureResponse
+
+    result = _capture_impl(request.label)
+    return PbCaptureResponse(success=result["success"], message=result["message"],
+                             snapshot_id=result["snapshot_id"], frame_id=result["frame_id"],
+                             captured_at=result["captured_at"])
+
+
+@service.mcp(LOCATE_BATCH_ID)
+def locate_batch_mcp(request: LocateBatch_Request) -> LocateBatch_Response:
+    """拿一串 capture 钉住的帧，**一次请求带多张图**问 VLM"哪张最清楚"，再量那一帧。
+
+    `snapshot_ids` 是 JSON 字符串列表，顺序即优先级；`max_images` <=0 用默认 6（硬上限 8）。
+    返回的 `result_json` 与 `locate` 同字段，另加 `batch: {index, snapshot_id, tried,
+    vlm_ms, vlm}`；`best_index` / `snapshot_id` 指出被选中的那一帧。
+    一张都没看清时 success=false，不会拿别的帧凑——调用方该如实报"没看到"。
+    """
+    result = _locate_batch_impl(request.target, request.snapshot_ids, request.max_images)
+    return LocateBatch_Response(success=result["success"], message=result["message"],
+                                result_json=result["result_json"],
+                                snapshot_id=result["snapshot_id"],
+                                best_index=result["best_index"])
+
+
+@service.grpc(LOCATE_BATCH_ID)
+def locate_batch_grpc(request, context):             # noqa: ARG001 —— gRPC 约定
+    """同 locate_batch_mcp，gRPC 传输。"""
+    from grasp_geometry_pb2 import LocateBatch_Response as PbLocateBatchResponse
+
+    result = _locate_batch_impl(request.target, request.snapshot_ids, request.max_images)
+    return PbLocateBatchResponse(success=result["success"], message=result["message"],
+                                 result_json=result["result_json"],
+                                 snapshot_id=result["snapshot_id"],
+                                 best_index=result["best_index"])
 
 
 # ─────────────────────────────────────────────────────────── 留档
