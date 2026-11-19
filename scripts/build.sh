@@ -42,8 +42,11 @@ elif [[ "$(cat "$STAMP" 2>/dev/null)" != "$CUR_HASH" ]]; then
 fi
 if [[ -z "$reason" ]]; then
     echo "[grasp_geometry/build] codegen 已是最新（契约未变），跳过（契约指纹 ${CUR_HASH:0:12}）"
-    touch rbnx-build/.rbnx-built
+    # 顺序很重要：rbnx 用「包内目录 mtime 是否比 .rbnx-built 新」判断是否重建，所以
+    # 任何写操作都必须在 touch 标记**之前**完成，否则标记立刻又"过期"。
     rm -rf rbnx-build/codegen/**/__pycache__ rbnx-build/codegen/*/__pycache__ 2>/dev/null || true
+    find rbnx-build/codegen -name '__pycache__' -type d -prune -exec rm -rf {} + 2>/dev/null || true
+    touch rbnx-build/.rbnx-built
     exit 0
 fi
 echo "[grasp_geometry/build] 重新生成 codegen（原因：${reason}）"
