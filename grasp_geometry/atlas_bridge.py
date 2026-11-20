@@ -39,7 +39,7 @@ from grasp_geometry_mcp import (Capture_Request, Capture_Response,
 
 from .camera import CameraFeed, FrameUnavailable
 from .config import Config
-from .core.detectors import VlmDetector
+from .core.detectors import FallbackDetector, VlmDetector, YoloDetector
 from .core.locate import locate as locate_core
 
 log = logging.getLogger("grasp_geometry")
@@ -147,6 +147,35 @@ def _parse_box(box_text: str) -> list[float] | None:
     return box
 
 
+def _make_detector(config, target: str):
+    """按 config.detector 组装检测器：vlm / yolo / auto（YOLO 优先，没检到退 VLM）。"""
+    mode = getattr(config, "detector", "auto") or "auto"
+    vlm = None
+    if config.vlm_base_url and config.vlm_api_key and config.vlm_model:
+        vlm = VlmDetector(name=target, base_url=config.vlm_base_url,
+                          api_key=config.vlm_api_key, model=config.vlm_model,
+                          timeout_s=config.vlm_timeout_s)
+    if mode == "vlm":
+        return vlm
+    yolo = None
+    if getattr(config, "yolo_weights", ""):
+        yolo = YoloDetector(name=target, endpoint=config.yolo_endpoint,
+                            weights=config.yolo_weights, conf=config.yolo_conf,
+                            imgsz=config.yolo_imgsz,
+                            python=config.yolo_python, script=config.yolo_server_script,
+                            autolabel_dir=config.yolo_autolabel_dir)
+    if mode == "yolo":
+        return yolo
+    if yolo is not None and vlm is not None:
+        chosen = FallbackDetector(yolo, vlm, autolabel_dir=config.yolo_autolabel_dir, name=target)
+    else:
+        chosen = yolo or vlm
+    log.info("检测器：detector=%s → %s（YOLO=%s，VLM=%s）", mode,
+             type(chosen).__name__ if chosen is not None else "无",
+             "有" if yolo is not None else "无", "有" if vlm is not None else "无")
+    return chosen
+
+
 def _locate_impl(target: str, box_text: str) -> dict:
     """一次完整的 locate。返回 {"success","message","result_json"}。"""
     config = _state.config
@@ -174,15 +203,12 @@ def _locate_impl(target: str, box_text: str) -> dict:
         request_id = uuid.uuid4().hex[:12]
         detector = None
         if box is None:
-            if not (config.vlm_base_url and config.vlm_api_key and config.vlm_model):
+            detector = _make_detector(config, target)
+            if detector is None:
                 return _failure(
-                    "没给 box 且 VLM 凭据不全（config.vlm_base_url/vlm_api_key/vlm_model）："
-                    "要么补全凭据让服务自己检测，要么调用时给 box")
-            detector = VlmDetector(
-                name=target, base_url=config.vlm_base_url,
-                api_key=config.vlm_api_key, model=config.vlm_model,
-                timeout_s=config.vlm_timeout_s,
-            )
+                    "没给 box 且没有可用检测器：config.detector=%s，"
+                    "YOLO 需要 config.yolo_weights，VLM 需要 vlm_base_url/vlm_api_key/vlm_model"
+                    % getattr(config, "detector", "auto"))
 
         sink: dict = {}
         try:
@@ -301,16 +327,15 @@ def _locate_batch_impl(target: str, snapshot_ids_text: str, max_images: int) -> 
     target = (target or "").strip()
     if not target:
         return _failure("请求非法：批量检测必须给 target（没有 box 直通模式）")
-    if not (config.vlm_base_url and config.vlm_api_key and config.vlm_model):
-        return _failure("VLM 凭据不全（config.vlm_base_url/vlm_api_key/vlm_model）")
+    detector = _make_detector(config, target)
+    if detector is None:
+        return _failure("没有可用检测器（config.detector=%s）：YOLO 需要 yolo_weights，VLM 需要凭据"
+                        % getattr(config, "detector", "auto"))
 
     if not _state.locate_lock.acquire(blocking=False):
         return _failure("上一次 locate/locate_batch 还没处理完（服务一次只处理一个请求）")
     try:
         started = time.monotonic()
-        detector = VlmDetector(
-            name=target, base_url=config.vlm_base_url, api_key=config.vlm_api_key,
-            model=config.vlm_model, timeout_s=config.vlm_timeout_s)
         images = [shot["rgb"] for _, shot in shots]
         try:
             found = detector.detect_multi(images)

@@ -61,6 +61,17 @@ class Config:
     vlm_model: str = ""
     vlm_timeout_s: float = 90.0
 
+    # 检测器选择：vlm=只用大模型；yolo=只用本地 YOLO（失败即报错）；
+    # auto=YOLO 优先、没检到再走 VLM（推荐）。YOLO 由本机旁路服务提供，见 scripts/yolo_server.py。
+    detector: str = "auto"
+    yolo_endpoint: str = "http://127.0.0.1:8899"
+    yolo_weights: str = ""
+    yolo_python: str = ""
+    yolo_server_script: str = ""
+    yolo_conf: float = 0.35
+    yolo_imgsz: int = 640
+    yolo_autolabel_dir: str = ""
+
     # 运行时
     frame_stale_s: float = 2.0
     locate_timeout_s: float = 120.0
@@ -118,6 +129,25 @@ class Config:
         cfg.vlm_timeout_s = _as_float(raw.get("vlm_timeout_s", 90.0), "vlm_timeout_s")
         if cfg.vlm_timeout_s <= 0:
             raise ValueError("config.vlm_timeout_s 要 > 0")
+
+        cfg.detector = str(raw.get("detector", "auto") or "auto").strip().lower()
+        if cfg.detector not in ("vlm", "yolo", "auto"):
+            raise ValueError(f"config.detector 只能是 vlm/yolo/auto，收到 {cfg.detector!r}")
+        cfg.yolo_endpoint = str(raw.get("yolo_endpoint", "http://127.0.0.1:8899")
+                                or "http://127.0.0.1:8899").strip()
+        cfg.yolo_weights = str(raw.get("yolo_weights", "") or "").strip()
+        cfg.yolo_python = str(raw.get("yolo_python", "") or "").strip()
+        cfg.yolo_server_script = str(raw.get("yolo_server_script", "") or "").strip()
+        cfg.yolo_conf = _as_float(raw.get("yolo_conf", 0.35), "yolo_conf")
+        if not (0.0 < cfg.yolo_conf < 1.0):
+            raise ValueError("config.yolo_conf 要在 (0,1) 之间")
+        cfg.yolo_imgsz = _as_int(raw.get("yolo_imgsz", 640), "yolo_imgsz")
+        if cfg.yolo_imgsz < 64:
+            raise ValueError("config.yolo_imgsz 要 >= 64")
+        cfg.yolo_autolabel_dir = str(raw.get("yolo_autolabel_dir", "") or "").strip()
+        if cfg.detector in ("yolo", "auto") and not cfg.yolo_weights:
+            log.warning("detector=%s 但 config.yolo_weights 为空：YOLO 不可用，将只用 VLM",
+                        cfg.detector)
         if not box_mode_ready(raw):
             log.warning(
                 "VLM 凭据不全（vlm_base_url/vlm_api_key/vlm_model）："

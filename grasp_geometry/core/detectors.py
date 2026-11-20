@@ -9,6 +9,8 @@
 import base64
 import json
 import re
+import subprocess
+import time
 import urllib.request
 
 import cv2
@@ -202,3 +204,226 @@ class VlmDetector:
             return None
         return {"index": index, "bbox": [float(x0), float(y0), float(x1), float(y1), angle],
                 "center_px": ((x0 + x1) / 2.0, (y0 + y1) / 2.0), "source": "vlm-multi"}
+
+
+# --------------------------------------------------------------------------- 本地 YOLO
+class YoloDetector:
+    """本地 YOLO（旋转框）检测器，通过本机旁路服务调用。
+
+    为什么是 HTTP 旁路而不是直接 import：系统 python 的 numpy 是 2.x，而本机 torch 是
+    numpy 1.x 编译的，直接 `torch.from_numpy` 会报 "Numpy is not available"。所以 YOLO
+    跑在 `~/yolo_env`（numpy 1.26）的独立进程里（`scripts/yolo_server.py`），本类只做
+    HTTP 客户端，并负责在服务没起时懒启动它。旁路服务挂了不影响本服务：auto 模式会退回 VLM。
+    """
+
+    def __init__(self, name: str, endpoint: str, weights: str = "", conf: float = 0.35,
+                 imgsz: int = 640, timeout_s: float = 10.0, python: str = "",
+                 script: str = "", autolabel_dir: str = ""):
+        self.name = name
+        self.endpoint = endpoint.rstrip("/")
+        self.weights = weights
+        self.conf = float(conf)
+        self.imgsz = int(imgsz)
+        self.timeout_s = float(timeout_s)
+        self.python = python
+        self.script = script
+        self.autolabel_dir = autolabel_dir
+        self._spawned_at = 0.0
+        self.last_result = None
+
+    # -- 与旁路服务的通信 -------------------------------------------------
+    def _url(self, path: str) -> str:
+        return self.endpoint + path
+
+    def _health(self) -> dict | None:
+        try:
+            with urllib.request.urlopen(self._url("/health"), timeout=2.0) as resp:
+                return json.loads(resp.read())
+        except Exception:                      # noqa: BLE001 —— 没起就是没起
+            return None
+
+    def _spawn(self) -> None:
+        """懒启动旁路服务（同一个端口只起一次；起不来就算了，auto 会退回 VLM）。"""
+        if not (self.python and self.script):
+            return
+        if time.time() - self._spawned_at < 30.0:      # 起失败后 30 s 内不再反复拉起
+            return
+        self._spawned_at = time.time()
+        port = 8899
+        try:
+            tail = self.endpoint.rsplit(":", 1)[-1]
+            port = int(tail.split("/")[0])
+        except Exception:                      # noqa: BLE001
+            pass
+        args = [self.python, self.script, "--weights", self.weights, "--port", str(port),
+                "--imgsz", str(self.imgsz)]
+        try:
+            log_path = "/tmp/yolo_server_%d.log" % port
+            with open(log_path, "ab") as log_fh:
+                subprocess.Popen(args, stdout=log_fh, stderr=log_fh,
+                                 start_new_session=True, close_fds=True)
+            print("[yolo] 已拉起旁路服务：%s（日志 %s）" % (" ".join(args), log_path), flush=True)
+        except Exception as error:             # noqa: BLE001
+            print("[yolo] 拉起旁路服务失败：%s" % error, flush=True)
+
+    def _ensure_server(self) -> dict | None:
+        info = self._health()
+        if info is not None:
+            return info
+        self._spawn()
+        for _ in range(25):                    # 最多等 25 s（载权重 + warmup 约 6–10 s）
+            time.sleep(1.0)
+            info = self._health()
+            if info is not None:
+                return info
+        return None
+
+    def _post(self, images, conf: float) -> dict:
+        import base64
+        payload = {"conf": conf, "images": []}
+        for image in images:
+            ok, encoded = cv2.imencode(".jpg", image, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
+            if not ok:
+                raise RuntimeError("这一帧编不成 JPEG")
+            payload["images"].append({"name": self.name,
+                                      "b64": base64.b64encode(encoded.tobytes()).decode()})
+        request = urllib.request.Request(
+            self._url("/detect"), data=json.dumps(payload).encode(),
+            headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(request, timeout=self.timeout_s) as resp:
+            return json.loads(resp.read())
+
+    # -- 检测器接口 -------------------------------------------------------
+    @staticmethod
+    def _to_obb(box: dict) -> dict:
+        x0, y0, x1, y1 = box["x1"], box["y1"], box["x2"], box["y2"]
+        angle = float(box.get("angle_deg") or 0.0)
+        return {"bbox": [float(x0), float(y0), float(x1), float(y1), angle],
+                "center_px": (float(box["cx"]), float(box["cy"])),
+                "corners_px": [[float(x0), float(y0)], [float(x1), float(y0)],
+                               [float(x1), float(y1)], [float(x0), float(y1)]],
+                "source": "yolo", "angle_deg": angle, "score": float(box.get("conf") or 0.0),
+                "class_name": box.get("name", "")}
+
+    def detect(self, image) -> dict | None:
+        info = self._ensure_server()
+        if info is None:
+            self.last_result = {"error": "YOLO 旁路服务没起来（%s）" % self.endpoint}
+            raise RuntimeError("YOLO 旁路服务没起来：%s" % self.endpoint)
+        reply = self._post([image], self.conf)
+        boxes = (reply.get("items") or [[]])[0]
+        self.last_result = {"model": "yolo", "endpoint": self.endpoint,
+                            "weights": info.get("weights"), "ms": reply.get("ms"),
+                            "boxes": boxes[:5], "error": None}
+        if not boxes:
+            return None
+        return self._to_obb(boxes[0])
+
+    def detect_multi(self, images) -> dict | None:
+        info = self._ensure_server()
+        if info is None:
+            self.last_result = {"error": "YOLO 旁路服务没起来（%s）" % self.endpoint}
+            raise RuntimeError("YOLO 旁路服务没起来：%s" % self.endpoint)
+        reply = self._post(list(images), self.conf)
+        items = reply.get("items") or []
+        best = None
+        for index, boxes in enumerate(items):
+            if not boxes:
+                continue
+            box = max(boxes, key=lambda b: (float(b.get("conf") or 0.0),
+                                            float(b.get("w") or 0.0) * float(b.get("h") or 0.0)))
+            score = float(box.get("conf") or 0.0) * 1.0 + 1e-6 * float(box["w"]) * float(box["h"])
+            if best is None or score > best[0]:
+                best = (score, index, box)
+        self.last_result = {"model": "yolo", "endpoint": self.endpoint,
+                            "weights": info.get("weights"), "ms": reply.get("ms"),
+                            "tried": len(items),
+                            "picked": None if best is None else best[1],
+                            "boxes": [item[:3] for item in items], "error": None}
+        if best is None:
+            return None
+        _, index, box = best
+        obb = self._to_obb(box)
+        obb["index"] = int(index)
+        return obb
+
+    def diagnostics(self) -> dict:
+        return self.last_result or {"model": "yolo", "boxes": [], "error": None}
+
+
+class FallbackDetector:
+    """YOLO 优先，没检到/出错再走 VLM；并把「YOLO 漏检但 VLM 看到了」的帧存下来当训练数据。"""
+
+    def __init__(self, primary: YoloDetector, fallback: VlmDetector | None,
+                 autolabel_dir: str = "", name: str = ""):
+        self.primary = primary
+        self.fallback = fallback
+        self.autolabel_dir = autolabel_dir
+        self.name = name
+        self.last_result: dict = {}
+
+    def _save_miss(self, image, obb: dict | None) -> None:
+        if not self.autolabel_dir:
+            return
+        try:
+            import os
+            import time as _time
+            os.makedirs(self.autolabel_dir, exist_ok=True)
+            stamp = _time.strftime("%Y%m%d-%H%M%S")
+            base = os.path.join(self.autolabel_dir, "miss_%s_%03d" % (stamp, int(_time.time() * 1000) % 1000))
+            cv2.imwrite(base + ".jpg", image)
+            with open(base + ".json", "w", encoding="utf-8") as fh:
+                json.dump({"target": self.name,
+                           "vlm_bbox": None if obb is None else obb.get("bbox")},
+                          fh, ensure_ascii=False)
+        except Exception:                      # noqa: BLE001 —— 落盘失败不能影响抓取
+            pass
+
+    def detect(self, image) -> dict | None:
+        yolo_error = None
+        try:
+            obb = self.primary.detect(image)
+        except Exception as error:             # noqa: BLE001 —— YOLO 挂了就走 VLM
+            obb, yolo_error = None, "%s: %s" % (type(error).__name__, error)
+        if obb is not None:
+            self.last_result = {"picked": "yolo", "yolo_error": yolo_error}
+            return obb
+        if self.fallback is None:
+            self.last_result = {"picked": None, "yolo_error": yolo_error}
+            return None
+        obb = self.fallback.detect(image)
+        self.last_result = {"picked": "vlm" if obb else None, "yolo_error": yolo_error}
+        if obb is not None:
+            self._save_miss(image, obb)
+        return obb
+
+    def detect_multi(self, images) -> dict | None:
+        yolo_error = None
+        try:
+            obb = self.primary.detect_multi(images)
+        except Exception as error:             # noqa: BLE001
+            obb, yolo_error = None, "%s: %s" % (type(error).__name__, error)
+        if obb is not None:
+            self.last_result = {"picked": "yolo", "yolo_error": yolo_error}
+            return obb
+        if self.fallback is None:
+            self.last_result = {"picked": None, "yolo_error": yolo_error}
+            return None
+        obb = self.fallback.detect_multi(images)
+        self.last_result = {"picked": "vlm" if obb else None, "yolo_error": yolo_error}
+        if obb is not None:
+            index = int(obb.get("index") or 0)
+            if 0 <= index < len(images):
+                self._save_miss(images[index], obb)
+        return obb
+
+    def diagnostics(self) -> dict:
+        out = {"mode": "auto", "picked": self.last_result.get("picked"),
+               "yolo_error": self.last_result.get("yolo_error")}
+        for key, det in (("yolo", self.primary), ("vlm", self.fallback)):
+            if det is not None and hasattr(det, "diagnostics"):
+                try:
+                    out[key] = det.diagnostics()
+                except Exception:              # noqa: BLE001
+                    out[key] = None
+        return out
