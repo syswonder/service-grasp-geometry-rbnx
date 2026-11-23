@@ -147,6 +147,84 @@ def _parse_box(box_text: str) -> list[float] | None:
     return box
 
 
+def _draw_boxes(image, boxes):
+    """在图上画 OBB（cx,cy,w,h,angle_deg）+ 置信度，返回新图。"""
+    try:
+        out = image.copy()
+        for box in boxes or []:
+            cx, cy = float(box.get("cx", 0)), float(box.get("cy", 0))
+            w, h = float(box.get("w", 0)), float(box.get("h", 0))
+            if w <= 0 or h <= 0:
+                continue
+            angle = float(box.get("angle_deg") or 0.0)
+            pts = cv2.boxPoints(((cx, cy), (w, h), angle)).astype("int32")
+            conf = float(box.get("conf") or 0.0)
+            color = (60, 220, 60) if conf >= 0.5 else (40, 190, 240)
+            cv2.polylines(out, [pts], True, color, 2)
+            label = "%s %.2f %.0fdeg" % (box.get("name") or "?", conf, angle)
+            x, y = int(pts[:, 0].min()), max(16, int(pts[:, 1].min()) - 6)
+            cv2.putText(out, label, (x, y), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 0, 0), 3, cv2.LINE_AA)
+            cv2.putText(out, label, (x, y), cv2.FONT_HERSHEY_SIMPLEX, 0.55, color, 1, cv2.LINE_AA)
+        return out
+    except Exception:                          # noqa: BLE001 —— 画图失败不能影响抓取
+        return image
+
+
+def _save_batch_shots(config, target: str, shots, detector, found):
+    """把「这一次批量观察」的每一张图 + 每张的检测框/置信度落盘，方便事后回看。
+
+    目录：<log_dir 的同级>/batches/<YYYYmmdd-HHMMSS>-<request>/，含
+        boxes.json          每张的框（置信度/角度/中心）、选中第几张、耗时
+        N_<snapshot_id>.jpg 画好框的原图（1280x720）
+    """
+    try:
+        import os
+        import time as _time
+        base_dir = os.path.join(os.path.dirname(os.path.abspath(config.log_dir)), "batches")
+        stamp = _time.strftime("%Y%m%d-%H%M%S")
+        out_dir = os.path.join(base_dir, "%s-%s" % (stamp, uuid.uuid4().hex[:6]))
+        os.makedirs(out_dir, exist_ok=True)
+
+        diag = detector.diagnostics() if hasattr(detector, "diagnostics") else {}
+        per_image = []
+        yolo = diag.get("yolo") if isinstance(diag, dict) else None
+        boxes_per_image = (yolo or {}).get("boxes") or []
+        for index, (snapshot_id, shot) in enumerate(shots):
+            boxes = boxes_per_image[index] if index < len(boxes_per_image) else []
+            image = _draw_boxes(shot["rgb"], boxes)
+            cv2.imwrite(os.path.join(out_dir, "%d_%s.jpg" % (index, snapshot_id)),
+                        image, [int(cv2.IMWRITE_JPEG_QUALITY), 90])
+            per_image.append({"index": index, "snapshot_id": snapshot_id,
+                              "boxes": boxes, "n_boxes": len(boxes),
+                              "best_conf": max([float(b.get("conf") or 0) for b in boxes], default=0.0),
+                              "frame_id": shot.get("frame_id") or ""})
+
+        summary = {"target": target, "saved_at": stamp, "n_shots": len(per_image),
+                   "picked": diag.get("picked") if isinstance(diag, dict) else None,
+                   "yolo_ms": (yolo or {}).get("ms"),
+                   "chosen_index": (int(found["index"]) if found else None),
+                   "chosen_snapshot_id": (shots[int(found["index"])][0] if found else None),
+                   "images": per_image}
+        with open(os.path.join(out_dir, "boxes.json"), "w", encoding="utf-8") as fh:
+            json.dump(summary, fh, ensure_ascii=False, indent=2)
+
+        # 只留最近 100 批，别把磁盘塞满
+        try:
+            subdirs = sorted(d for d in os.listdir(base_dir)
+                             if os.path.isdir(os.path.join(base_dir, d)))
+            for stale in subdirs[:-100]:
+                import shutil
+                shutil.rmtree(os.path.join(base_dir, stale), ignore_errors=True)
+        except Exception:                      # noqa: BLE001
+            pass
+        log.info("批量观察落盘：%s（%d 张，选中第 %s 张）", out_dir, len(per_image),
+                 summary["chosen_index"])
+        return out_dir
+    except Exception as error:                 # noqa: BLE001 —— 落盘失败不能影响抓取
+        log.warning("批量观察落盘失败：%s: %s", type(error).__name__, error)
+        return ""
+
+
 def _make_detector(config, target: str):
     """按 config.detector 组装检测器：vlm / yolo / auto（YOLO 优先，没检到退 VLM）。"""
     mode = getattr(config, "detector", "auto") or "auto"
@@ -343,6 +421,7 @@ def _locate_batch_impl(target: str, snapshot_ids_text: str, max_images: int) -> 
             log.error("→ 批量检测抛异常：%s: %s", type(error).__name__, error)
             return _failure(f"{type(error).__name__}: {error}")
         vlm_ms = (time.monotonic() - started) * 1000.0
+        _save_batch_shots(config, target, shots, detector, found)
 
         if found is None:
             why = "批量看了 %d 张都没找到目标" % len(images)
