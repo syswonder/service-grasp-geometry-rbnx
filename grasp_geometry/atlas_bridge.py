@@ -101,8 +101,8 @@ def on_init(raw_config: dict) -> Ok | Err:
             return Err(f"相机绑定失败：{type(error).__name__}: {error}")
         _state.camera = camera
         _state.started = True
-        log.info("grasp_geometry 就绪：top_point_source=%s depth_units_mm=%s log_dir=%s",
-                 config.top_point_source, config.depth_units_mm,
+        log.info("grasp_geometry 就绪：top_point_source=%s depth_units_mm=%s max_range_m=%s log_dir=%s",
+                 config.top_point_source, config.depth_units_mm, config.max_range_m,
                  str(log_dir(config)))
         return Ok()
 
@@ -170,12 +170,47 @@ def _draw_boxes(image, boxes):
         return image
 
 
+def _depth_preview(depth, boxes, chosen: bool = False, label: str = ""):
+    """深度图（毫米，0=无效）伪彩色预览 + 检测框。只看图用；量数据以 .npy 为准。"""
+    try:
+        depth = np.asarray(depth)
+        valid = np.isfinite(depth) & (depth > 0)
+        color = np.zeros(depth.shape + (3,), dtype=np.uint8)
+        if valid.any():
+            lo, hi = np.percentile(depth[valid], [2.0, 98.0])
+            if not np.isfinite(lo) or not np.isfinite(hi) or hi <= lo:
+                hi = lo + 1.0
+            gray = np.zeros(depth.shape, dtype=np.uint8)
+            gray[valid] = np.clip((depth[valid] - lo) / (hi - lo), 0, 1) * 255
+            color = cv2.applyColorMap(gray, cv2.COLORMAP_TURBO)
+            text = "depth mm %.0f..%.0f" % (lo, hi)
+        else:
+            text = "depth: no valid pixels"
+        color = _draw_boxes(color, boxes)
+        cv2.putText(color, text, (10, 24), cv2.FONT_HERSHEY_SIMPLEX,
+                    0.6, (0, 0, 0), 3, cv2.LINE_AA)
+        cv2.putText(color, text, (10, 24), cv2.FONT_HERSHEY_SIMPLEX,
+                    0.6, (255, 255, 255), 1, cv2.LINE_AA)
+        if chosen:
+            cv2.rectangle(color, (0, 0), (color.shape[1] - 1, color.shape[0] - 1),
+                          (0, 215, 255), 6)
+            cv2.putText(color, "CHOSEN %s" % label, (10, color.shape[0] - 14),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 0), 4, cv2.LINE_AA)
+            cv2.putText(color, "CHOSEN %s" % label, (10, color.shape[0] - 14),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 215, 255), 2, cv2.LINE_AA)
+        return color
+    except Exception:                      # noqa: BLE001 —— 预览失败不影响抓取
+        return np.zeros(depth.shape + (3,), dtype=np.uint8)
+
+
 def _save_batch_shots(config, target: str, shots, detector, found):
-    """把「这一次批量观察」的每一张图 + 每张的检测框/置信度落盘，方便事后回看。
+    """把「这一次批量观察」的每一张图 + 深度 + 每张的检测框/置信度落盘，方便事后回看。
 
     目录：<log_dir 的同级>/batches/<YYYYmmdd-HHMMSS>-<request>/，含
-        boxes.json          每张的框（置信度/角度/中心）、选中第几张、耗时
-        N_<snapshot_id>.jpg 画好框的原图（1280x720）
+        boxes.json            每张的框（置信度/角度/中心）、位姿标签、帧时间、选中第几张、耗时
+        N_<snapshot_id>.jpg   画好框的原图（选中那张带 CHOSEN 边框）
+        N_<snapshot_id>_depth.npy  原始深度（毫米，0=无效）
+        N_<snapshot_id>_depth.png  深度伪彩色预览（框也画上，只看图用）
     """
     try:
         import os
@@ -188,41 +223,96 @@ def _save_batch_shots(config, target: str, shots, detector, found):
         diag = detector.diagnostics() if hasattr(detector, "diagnostics") else {}
         per_image = []
         yolo = diag.get("yolo") if isinstance(diag, dict) else None
-        boxes_per_image = (yolo or {}).get("boxes") or []
+        # 两个检测器的诊断结构：裸 YoloDetector 把每张图的框放在顶层 `boxes`；
+        # FallbackDetector（YOLO+VLM）把它们套在 `yolo.boxes` 下。
+        boxes_per_image = ((yolo or {}).get("boxes")
+                           or (diag.get("boxes") if isinstance(diag, dict) else None)
+                           or [])
+        yolo_ms = diag.get("ms") if isinstance(diag, dict) else None
+        if yolo_ms is None and isinstance(yolo, dict):
+            yolo_ms = yolo.get("ms")
+        detector_name = None
+        if isinstance(diag, dict):
+            detector_name = diag.get("model") or diag.get("mode")
+            if detector_name is None and isinstance(yolo, dict):
+                detector_name = yolo.get("model")
+        chosen_index = int(found["index"]) if found else -1
         for index, (snapshot_id, shot) in enumerate(shots):
             boxes = boxes_per_image[index] if index < len(boxes_per_image) else []
+            label = str(shot.get("label") or "")
+            chosen = index == chosen_index
             image = _draw_boxes(shot["rgb"], boxes)
+            if chosen:
+                cv2.rectangle(image, (0, 0), (image.shape[1] - 1, image.shape[0] - 1),
+                              (0, 215, 255), 6)
+                cv2.putText(image, "CHOSEN %s" % label, (10, image.shape[0] - 14),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 0), 4, cv2.LINE_AA)
+                cv2.putText(image, "CHOSEN %s" % label, (10, image.shape[0] - 14),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 215, 255), 2, cv2.LINE_AA)
             cv2.imwrite(os.path.join(out_dir, "%d_%s.jpg" % (index, snapshot_id)),
                         image, [int(cv2.IMWRITE_JPEG_QUALITY), 90])
+            depth_name = "%d_%s_depth.npy" % (index, snapshot_id)
+            np.save(os.path.join(out_dir, depth_name), np.asarray(shot["depth"]))
+            cv2.imwrite(os.path.join(out_dir, "%d_%s_depth.png" % (index, snapshot_id)),
+                        _depth_preview(shot["depth"], boxes, chosen, label))
             per_image.append({"index": index, "snapshot_id": snapshot_id,
+                              "label": label, "captured_at": shot.get("captured_at"),
+                              "chosen": chosen,
                               "boxes": boxes, "n_boxes": len(boxes),
                               "best_conf": max([float(b.get("conf") or 0) for b in boxes], default=0.0),
-                              "frame_id": shot.get("frame_id") or ""})
+                              "frame_id": shot.get("frame_id") or "",
+                              "depth_file": depth_name})
 
         summary = {"target": target, "saved_at": stamp, "n_shots": len(per_image),
+                   "detector": detector_name,
                    "picked": diag.get("picked") if isinstance(diag, dict) else None,
-                   "yolo_ms": (yolo or {}).get("ms"),
-                   "chosen_index": (int(found["index"]) if found else None),
-                   "chosen_snapshot_id": (shots[int(found["index"])][0] if found else None),
+                   "yolo_ms": yolo_ms,
+                   "chosen_index": (chosen_index if chosen_index >= 0 else None),
+                   "chosen_snapshot_id": (shots[chosen_index][0] if chosen_index >= 0 else None),
+                   "chosen_label": (per_image[chosen_index]["label"] if chosen_index >= 0 else None),
                    "images": per_image}
         with open(os.path.join(out_dir, "boxes.json"), "w", encoding="utf-8") as fh:
             json.dump(summary, fh, ensure_ascii=False, indent=2)
 
-        # 只留最近 100 批，别把磁盘塞满
+        # 只留最近 1000 批，别把磁盘塞满（每批现在含深度，约 10 MB 级，1000 批约 10 GB）
         try:
             subdirs = sorted(d for d in os.listdir(base_dir)
                              if os.path.isdir(os.path.join(base_dir, d)))
-            for stale in subdirs[:-100]:
+            for stale in subdirs[:-1000]:
                 import shutil
                 shutil.rmtree(os.path.join(base_dir, stale), ignore_errors=True)
         except Exception:                      # noqa: BLE001
             pass
-        log.info("批量观察落盘：%s（%d 张，选中第 %s 张）", out_dir, len(per_image),
+        log.info("批量观察落盘：%s（%d 张 + 深度，选中第 %s 张）", out_dir, len(per_image),
                  summary["chosen_index"])
         return out_dir
     except Exception as error:                 # noqa: BLE001 —— 落盘失败不能影响抓取
         log.warning("批量观察落盘失败：%s: %s", type(error).__name__, error)
         return ""
+
+
+def _save_batch_selected(out_dir, target: str, shots, index, found, payload):
+    """把「选中了哪一帧 + 那一帧算出来的几何」单独写一份，和帧放一起。"""
+    try:
+        import os
+        if not out_dir:
+            return
+        if 0 <= index < len(shots):
+            snapshot_id, shot = shots[index]
+            label = shot.get("label") or ""
+            frame_id = shot.get("frame_id") or ""
+            captured_at = shot.get("captured_at")
+        else:
+            snapshot_id, label, frame_id, captured_at = "", "", "", None
+        data = {"target": target, "chosen_index": int(index),
+                "snapshot_id": snapshot_id, "label": label,
+                "frame_id": frame_id, "captured_at": captured_at,
+                "bbox": (list(found.get("bbox") or []) if found else None),
+                "result": payload}
+        with open(os.path.join(out_dir, "selected.json"), "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False, indent=2, default=_json_default)
+    except Exception as error:                 # noqa: BLE001 —— 落盘失败不能影响抓取
+        log.warning("批量选中记录落盘失败：%s: %s", type(error).__name__, error)
 
 
 def _make_detector(config, target: str):
@@ -296,6 +386,7 @@ def _locate_impl(target: str, box_text: str) -> dict:
                 dist_coeffs=np.asarray(config.dist_coeffs, dtype=float),
                 target=target, box=box, detector=detector,
                 top_point_source=config.top_point_source,
+                max_range_m=(config.max_range_m or None),
                 debug_sink=sink,
             )
         except Exception as error:                   # noqa: BLE001 —— 算不出来要如实报
@@ -335,7 +426,8 @@ def _locate_impl(target: str, box_text: str) -> dict:
 def _failure(message: str, request_id: str = "") -> dict:
     payload = {"ok": False, "why": message, "request_id": request_id}
     return {"success": False, "message": message,
-            "snapshot_id": "", "best_index": -1,
+            "snapshot_id": "", "frame_id": "", "captured_at": 0.0,
+            "best_index": -1,
             "result_json": json.dumps(payload, ensure_ascii=False, default=_json_default)}
 
 
@@ -421,14 +513,15 @@ def _locate_batch_impl(target: str, snapshot_ids_text: str, max_images: int) -> 
             log.error("→ 批量检测抛异常：%s: %s", type(error).__name__, error)
             return _failure(f"{type(error).__name__}: {error}")
         vlm_ms = (time.monotonic() - started) * 1000.0
-        _save_batch_shots(config, target, shots, detector, found)
+        batch_dir = _save_batch_shots(config, target, shots, detector, found)
 
         if found is None:
             why = "批量看了 %d 张都没找到目标" % len(images)
             log.warning("→ 批量检测失败：%s", why)
             payload = {"ok": False, "why": why, "tried": len(images),
-                       "vlm_ms": round(vlm_ms, 1),
+                       "vlm_ms": round(vlm_ms, 1), "batch_dir": batch_dir,
                        "vlm_raw": detector.diagnostics().get("parsed")}
+            _save_batch_selected(batch_dir, target, shots, -1, None, payload)
             return {"success": False, "message": why, "snapshot_id": "", "best_index": -1,
                     "result_json": json.dumps(payload, ensure_ascii=False, default=_json_default)}
 
@@ -441,6 +534,7 @@ def _locate_batch_impl(target: str, snapshot_ids_text: str, max_images: int) -> 
             dist_coeffs=np.asarray(config.dist_coeffs, dtype=float),
             target=target, box=list(found["bbox"]), detector=None,
             top_point_source=config.top_point_source,
+            max_range_m=(config.max_range_m or None),
             debug_sink=sink,
         )
         elapsed_ms = (time.monotonic() - started) * 1000.0
@@ -450,7 +544,10 @@ def _locate_batch_impl(target: str, snapshot_ids_text: str, max_images: int) -> 
             why = str(measured.get("why") or "选中那一帧没量出来")
             measured["batch"] = {"index": index, "snapshot_id": snapshot_id,
                                  "tried": len(images), "vlm_ms": round(vlm_ms, 1),
+                                 "batch_dir": batch_dir,
                                  "vlm": detector.diagnostics().get("parsed")}
+            measured["batch_dir"] = batch_dir
+            _save_batch_selected(batch_dir, target, shots, index, found, measured)
             _write_artifacts(request_id, config, shot["rgb"], shot["depth"], target,
                              list(found["bbox"]), result=measured, detector=detector)
             log.warning("→ %s 批量选中第 %d 帧（%s）但没量出来：%s（%.0f ms）",
@@ -468,7 +565,10 @@ def _locate_batch_impl(target: str, snapshot_ids_text: str, max_images: int) -> 
                                   "depth": list(shot["depth"].shape)}
         payload["batch"] = {"index": index, "snapshot_id": snapshot_id,
                             "tried": len(images), "vlm_ms": round(vlm_ms, 1),
+                            "batch_dir": batch_dir,
                             "vlm": detector.diagnostics().get("parsed")}
+        payload["batch_dir"] = batch_dir
+        _save_batch_selected(batch_dir, target, shots, index, found, payload)
         _write_artifacts(request_id, config, shot["rgb"], shot["depth"], target,
                          list(found["bbox"]), result=payload, detector=detector)
         log.info("→ %s ok（批量 %d 张选中第 %d 帧 %s）顶面=%s 宽=%s 用时=%.0fms",

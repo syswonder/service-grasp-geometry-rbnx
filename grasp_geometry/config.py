@@ -51,6 +51,10 @@ class Config:
     dist_coeffs: list[float] = field(default_factory=list)
     frame_id: str = ""
     depth_units_mm: float = 1.0
+    # 只处理相机光轴方向这么远以内的深度点（米）；0 = 不限。
+    # 远景点（地面/墙/桌面远端）先清零，避免把承托面/顶面拟合拖走；
+    # 物体本身超过这个距离直接判失败，不进入抓取。
+    max_range_m: float = 1.5
 
     # 顶面取法
     top_point_source: str = "topface"
@@ -117,6 +121,9 @@ class Config:
         cfg.depth_units_mm = _as_float(raw.get("depth_units_mm", 1.0), "depth_units_mm")
         if cfg.depth_units_mm <= 0:
             raise ValueError("config.depth_units_mm 要 > 0")
+        cfg.max_range_m = _as_float(raw.get("max_range_m", 1.5), "max_range_m")
+        if cfg.max_range_m < 0:
+            raise ValueError("config.max_range_m 要 >= 0（0 = 不限）")
 
         cfg.top_point_source = str(raw.get("top_point_source", "topface") or "topface").strip()
         if cfg.top_point_source not in TOP_POINT_SOURCES:

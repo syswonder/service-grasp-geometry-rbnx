@@ -19,6 +19,16 @@ from .vision import topface
 # （实测：46 mm 的方块报"物体太矮 1 mm"）。宁可这一眼就报"没量到"。
 MIN_FILLED_FRACTION = 0.5
 
+# 框芯没深度时要不要继续量（稀疏兜底）。
+# 换 Orbbec Gemini 336L 之后实测：红色反光塑料的框芯有效深度只有 4.3%、黑色垫板整块只有
+# 219 个点，而检测（YOLO conf 0.74）是准的。硬门限一开，就是「看得见、量不出、抓不了」。
+# 开着时改走这条路：物体没数不紧，它脚边那一圈（承托面）通常有数 → 用环带拟合承托面 →
+# 框中心射线与面求交得到物体**底面**中心 → 沿法线抬 sparse_object_height_m 当顶面。
+# 代价是高度是先验值不是量出来的；抓取端还有「接触即停」兜底（motion.descend_contact），
+# 顶多抓空，不会压穿台面。
+ALLOW_SPARSE_DEPTH = True
+SPARSE_OBJECT_HEIGHT_M = 0.030
+
 # 环带（用来拟合承托面那一圈）——与 topface 里同名常量取同值，这里是给下面的调用用。
 RING_INNER_M = 0.010
 RING_OUTER_M = 0.045
@@ -36,6 +46,9 @@ TOP_POINT_SOURCES = {"box_center": "pure", "topface": "geometric"}
 
 def locate(*, rgb, depth, camera_matrix, dist_coeffs, target: str,
            box=None, detector=None, top_point_source: str = "box_center",
+           allow_sparse: bool = ALLOW_SPARSE_DEPTH,
+           sparse_object_height_m: float = SPARSE_OBJECT_HEIGHT_M,
+           max_range_m: float | None = None,
            debug_sink: dict | None = None) -> dict:
     """看一帧，把目标的位置/朝向/尺寸量出来。
 
@@ -67,6 +80,13 @@ def locate(*, rgb, depth, camera_matrix, dist_coeffs, target: str,
     if depth.shape[:2] != rgb.shape[:2]:
         return _fail("深度 %s 和彩色 %s 尺寸对不上" % (depth.shape, rgb.shape))
 
+    # 距离过滤：只保留相机光轴方向 max_range_m 以内的深度点。远景点清零后，
+    # 承托面/顶面拟合不会被地面、墙、桌面远端拖走；物体本身超出范围会明确报错。
+    depth_raw = depth
+    if max_range_m is not None and float(max_range_m) > 0:
+        depth = np.array(depth, copy=True)
+        depth[depth > float(max_range_m) * 1000.0] = 0
+
     # ---- 1. 目标在哪：给了框就用，没给就检测 ----
     t0 = time.monotonic()
     if box is not None:
@@ -92,17 +112,56 @@ def locate(*, rgb, depth, camera_matrix, dist_coeffs, target: str,
         return _fail("目标框贴到画面边上了（%s），画面里没拍全——挪一下物体或换个姿势再拍"
                      % [round(x0, 1), round(y0, 1), round(x1, 1), round(y1, 1)])
 
+    # 远景检查用**过滤前**的深度：如果框里原本有 2 m 的点，清零后只会报“没有有效深度”，
+    # 分不清是超距还是反光；这里先明确告诉调用方“超过 1.5 m，不抓”。
+    if max_range_m is not None and float(max_range_m) > 0:
+        raw_distance = plane_mod.robust_depth_at(depth_raw, obb["bbox"], 0.001)
+        if raw_distance is not None and raw_distance > float(max_range_m):
+            return _fail("目标离相机 %.2f m，超过 %.2f m 的距离上限——已过滤远景点，"
+                         "只抓 %.2f m 以内的物体" % (raw_distance, float(max_range_m),
+                                                     float(max_range_m)))
+
     # ---- 2. 框里的深度够不够 ----
     t0 = time.monotonic()
     distance = plane_mod.robust_depth_at(depth, obb["bbox"], 0.001)
-    if distance is None:
-        return _fail("目标框里没有有效深度")
     filled = plane_mod.center_filled_fraction(depth, obb["bbox"])
-    steps_ms["depth_check"] = (time.monotonic() - t0) * 1000.0
-    if filled < MIN_FILLED_FRACTION:
+    sparse = distance is None or filled < MIN_FILLED_FRACTION
+    if sparse and not allow_sparse:
+        steps_ms["depth_check"] = (time.monotonic() - t0) * 1000.0
+        if distance is None:
+            return _fail("目标框里没有有效深度")
         return _fail("框中心那块几乎没有深度（有效 %.0f%%）——相机没测到物体本身"
                      "（多半是反光或者太近）。测不到就别量：挪一下物体、转个角度、"
                      "或者垫点哑光的东西再拍。" % (filled * 100))
+    if sparse:
+        # 物体自己没数：拿它脚边那圈承托面的有效深度当距离先验。环带按框的尺寸外扩，
+        # 圈不到点时再往外放一档（物体贴画面底边时下半圈会被裁掉）。
+        # **只取离框最近的那一批**：取整圈中位数会被远处的地面/箱子侧面拖走（实测一次
+        # 胡萝卜放在纸箱上：框芯 0% 深度，整圈中位 448 mm，实际箱盖只有 ~350 mm，于是
+        # 承托面拟合跑歪、法线偏 23°，规划报「姿态偏 23.4°」直接放弃）。
+        ring_hint = None
+        for outer_scale in (2.2, 3.2, 4.5):
+            ring_probe = plane_mod.annulus_pixels(obb["bbox"], depth.shape[0], depth.shape[1],
+                                                  inner_scale=1.06, outer_scale=outer_scale)
+            if len(ring_probe) == 0:
+                continue
+            u = np.round(ring_probe[:, 0]).astype(int)
+            v = np.round(ring_probe[:, 1]).astype(int)
+            values = depth[v, u].astype(float)
+            keep = values > 0
+            if int(keep.sum()) < 40:
+                continue
+            # 由近及远，先到先得：紧挨着物体的那圈才是它搁着的面。
+            order = np.argsort(np.hypot(u - obb["center_px"][0], v - obb["center_px"][1]))
+            nearest = order[keep[order]][:240]
+            ring_hint = float(np.median(values[nearest])) * 0.001
+            break
+        if ring_hint is None:
+            steps_ms["depth_check"] = (time.monotonic() - t0) * 1000.0
+            return _fail("框里和框外都没有有效深度——这一眼相机什么都没测到，"
+                         "挪一下物体或换个角度再拍")
+        distance = ring_hint
+    steps_ms["depth_check"] = (time.monotonic() - t0) * 1000.0
 
     # ---- 3. 承托面：环带 + 稳健拟合 ----
     # 环带圆心用**物体自己的投影点**，不用框中心：框偏了（VLM 实测偏十几像素）圆心跟着偏，
@@ -138,6 +197,18 @@ def locate(*, rgb, depth, camera_matrix, dist_coeffs, target: str,
     normal = normal / np.linalg.norm(normal)
     plane_point = np.asarray(fitted["point"], dtype=float)
 
+    # 框中心那条射线，与承托面的交点 = 物体的**底面**中心（稀疏兜底要用；非稀疏时只当
+    # 一致性检查）。t 是沿单位射线的斜距，不是相机 z。
+    ray = plane_mod.ray_directions(camera_matrix, dist_coeffs, [obb["center_px"]])[0]
+    denominator = float(ray @ normal)
+    surface_t = None
+    if abs(denominator) > 1e-6:
+        candidate_t = float((plane_point @ normal) / denominator)
+        if 0.05 < candidate_t < 6.0:
+            surface_t = candidate_t
+    if sparse and surface_t is None:
+        return _fail("框中心射线和承托面交不上（近乎平行），定不出物体底面")
+
     # ---- 4. 顶面中心：从深度图里把物体分出来，取顶面那一层的加权质心 ----
     # **不能**拿"框中心像素 + 框内深度中位数"反投影：那是拿**轮廓**的中心当物体中心。
     # 斜着看，轮廓里含可见侧面，中心落不到顶面中心上（实测平放斜视 25° 差 15.8 mm）；
@@ -150,8 +221,26 @@ def locate(*, rgb, depth, camera_matrix, dist_coeffs, target: str,
     topface_result = topface.estimate(depth, camera_matrix, dist_coeffs, obb["bbox"],
                                       method=method, support_hint=(plane_point, normal))
     steps_ms["topface"] = (time.monotonic() - t0) * 1000.0
+    plane_box = False
     if not topface_result["ok"]:
-        return _fail("顶面没量出来：" + topface_result["why"])
+        if not (sparse and allow_sparse and surface_t is not None):
+            return _fail("顶面没量出来：" + topface_result["why"])
+        # 稀疏兜底：深度图上分不出物体（反光/黑垫板），就退化到几何——承托面上那个交点
+        # 沿法线抬一个先验高度当顶面。高度是猜的，所以抓取端必须靠「接触即停」收尾。
+        base_center = ray * surface_t
+        top_point = base_center + normal * float(sparse_object_height_m)
+        plane_box = True
+        topface_result = {
+            "ok": True,
+            "top_point": top_point,
+            "height_m": float(sparse_object_height_m),
+            "top_pixels": None,
+            "long_axis": None,
+            "object_pixels": None,
+            "report": {"method": "plane_box", "sparse": True,
+                       "assumed_height_mm": round(float(sparse_object_height_m) * 1000, 3),
+                       "why": topface_result["why"]},
+        }
     top_point = np.asarray(topface_result["top_point"], dtype=float)
 
     # ---- 5. "图像上的框和角度"换算成三维方向与长度 ----
@@ -190,6 +279,7 @@ def locate(*, rgb, depth, camera_matrix, dist_coeffs, target: str,
         "detect_source": obb.get("source", "detector"),
         # 这次用的是哪条路（两套算法都留着，开关在配置里）。A/B 对照时看这一项。
         "top_point_source": top_point_source,
+        "max_range_m": max_range_m,
         "topface_method": method,
         "top_point_m": np.round(top_point, 6).tolist(),
         "support_point_m": np.round(plane_point, 6).tolist(),
@@ -205,6 +295,10 @@ def locate(*, rgb, depth, camera_matrix, dist_coeffs, target: str,
                       "inlier_ratio": fitted["inlier_ratio"],
                       "rms_mm": fitted["rms_m"] * 1000},
         "center_filled": filled,
+        # 这一次是不是走了稀疏兜底（框芯没深度）、顶面点是不是几何兜底算出来的。
+        # 光看 "ok" 分不出"量出来的"和"猜出来的"，抓空了要能回头看这一项。
+        "sparse_depth": bool(sparse),
+        "top_point_from_plane": bool(plane_box),
         "steps_ms": {k: round(v, 1) for k, v in steps_ms.items()},
     }
     if detector is not None and hasattr(detector, "diagnostics") and box is None:
