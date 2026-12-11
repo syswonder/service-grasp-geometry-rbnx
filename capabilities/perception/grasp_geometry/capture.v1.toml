@@ -1,8 +1,8 @@
 # robonix/service/perception/grasp_geometry/capture — 钉住当前这一帧，供批量测量用。
 #
-# 批量测量的前置步骤：技能每走完一个观察位就调一次 capture，服务把"此刻最新的
-# RGB-D"复制一份存进内存（FIFO，最多 16 帧），返回 snapshot_id；六个位都钉完，
-# 再调 locate_batch 把这一串帧一次送 VLM。
+# 批量测量的前置步骤：技能在观察位做夹爪开合快拍时逐帧调 capture，服务把"此刻最新的
+# RGB-D"复制一份存进内存（FIFO，最多 48 帧），返回 snapshot_id；各机位都拍完，
+# 再调 locate_batch 把每个机位一张代表图（fuse_groups 带整组帧）一次送 VLM。
 #
 # 单独用也有意义：想把某一瞬间的现场留档/复算时，钉住再批量测，比事后重拍更准。
 [contract]

@@ -6,6 +6,8 @@
 #
 # `fuse=true` 时换个量法：同一相机位姿拍的多帧（夹爪开合快拍）去重后深度逐像素取中值，
 # 在被指头挡住的地方用别的帧补回来，再在融合深度上跑几何。
+# `fuse_groups` 把多个机位的帧分开（每个机位一组），只融合被选中那一组——多机位快拍
+# 用这个；不同机位的深度不能混着取中值。
 [contract]
 id      = "robonix/service/perception/grasp_geometry/locate_batch"
 version = "1"

@@ -1,8 +1,8 @@
 # robonix/service/perception/grasp_geometry/capture — 把"当前这一帧"钉住，等批量测量。
 
-# 给批量测量用：技能每走一个观察位就 capture 一次（服务把它当时的最新帧复制一份存起来），
-# 六个位走完再调 locate_batch 一次把六帧一起送 VLM。
-# 存的是 RGB-D 原帧（不压缩），只在服务内存里，按 FIFO 最多留 16 帧。
+# 给批量测量用：技能在观察位做夹爪开合快拍时逐帧 capture（服务把当时的最新帧复制一份
+# 存起来），各机位拍完再调 locate_batch 一次，每机位一张代表图加 fuse_groups 送 VLM。
+# 存的是 RGB-D 原帧（不压缩），只在服务内存里，按 FIFO 最多留 48 帧。
 string label
 ---
 # 是否钉住了。false 时 message 写清原因（服务没初始化 / 相机没帧）。

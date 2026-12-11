@@ -69,7 +69,9 @@ class _Runtime:
     snapshots_lock: threading.Lock = threading.Lock()
 
 
-_MAX_SNAPSHOTS = 16
+# 多机位快拍：每个机位一组（默认 8 帧），4 个机位要 32 帧同时活着才能最后一起量，
+# 再留出改取景等零散帧。一帧 RGB-D 约 4.6 MB，48 帧约 220 MB。
+_MAX_SNAPSHOTS = 48
 _DEFAULT_BATCH_IMAGES = 6
 _MAX_BATCH_IMAGES = 8
 
@@ -504,12 +506,15 @@ def _fuse_batch_depths(shots):
 
 
 def _locate_batch_impl(target: str, snapshot_ids_text: str, max_images: int,
-                       fuse: bool = False) -> dict:
+                       fuse: bool = False, fuse_groups_text: str = "") -> dict:
     """多帧一次问 VLM，挑出最好的一帧，再对它跑一次深度几何。
 
     `fuse=True` 时不走"只量一帧"：把这一串帧（同一相机位姿拍的多帧，见技能的夹爪
     开合快拍）去重后逐像素取中值，在融合深度上跑几何——指头挡住的地方能在别的帧里
     补回来。框仍取第一帧的检测结果。
+
+    `fuse_groups_text` 是按机位分好组的帧（JSON：`[["a1","a2"], ...]`，与 snapshot_ids
+    一一对应）：只融合**被选中**那一组，不同机位的深度不能混着取中值。
     """
     config = _state.config
     if config is None or not _state.started:
@@ -523,16 +528,45 @@ def _locate_batch_impl(target: str, snapshot_ids_text: str, max_images: int,
         return _failure("snapshot_ids 要是非空的字符串列表（先调 capture 钉帧）")
     ids = [str(v) for v in raw_ids]
 
+    groups = None
+    if (fuse_groups_text or "").strip():
+        try:
+            raw_groups = json.loads(fuse_groups_text)
+        except json.JSONDecodeError as error:
+            return _failure(f"fuse_groups 不是合法 JSON：{error}")
+        if not isinstance(raw_groups, list) or not raw_groups:
+            return _failure("fuse_groups 要是非空的列表（每个机位一组 snapshot_id）")
+        groups = []
+        for group in raw_groups:
+            if not isinstance(group, list) or not group:
+                return _failure("fuse_groups 的每一项都要是非空的 snapshot_id 列表")
+            groups.append([str(v) for v in group])
+        if len(groups) != len(ids):
+            return _failure(f"fuse_groups 有 {len(groups)} 组，snapshot_ids 有 {len(ids)} 个"
+                            "（要一一对应）")
+
     with _state.snapshots_lock:
         shots = [(sid, _state.snapshots.get(sid)) for sid in ids]
+        group_shots = None
+        if groups is not None:
+            group_shots = [[(sid, _state.snapshots.get(sid)) for sid in group]
+                           for group in groups]
     missing = [sid for sid, shot in shots if shot is None]
+    if group_shots is not None:
+        missing += [sid for group in group_shots for sid, shot in group if shot is None]
+    missing = list(dict.fromkeys(missing))
     if missing:
         return _failure(f"这些 snapshot 不存在或已被挤掉（最多留 {_MAX_SNAPSHOTS} 帧）：{missing}")
     shots = [(sid, shot) for sid, shot in shots if shot is not None]
+    if group_shots is not None:
+        group_shots = [[(sid, shot) for sid, shot in group if shot is not None]
+                       for group in group_shots]
 
     limit = int(max_images) if int(max_images) > 0 else _DEFAULT_BATCH_IMAGES
     limit = max(1, min(_MAX_BATCH_IMAGES, limit))
     shots = shots[:limit]
+    if group_shots is not None:
+        group_shots = group_shots[:limit]
 
     target = (target or "").strip()
     if not target:
@@ -570,9 +604,16 @@ def _locate_batch_impl(target: str, snapshot_ids_text: str, max_images: int,
         snapshot_id, shot = shots[index]
         geometry_depth = shot["depth"]
         fuse_info = None
-        if fuse:
+        if group_shots is not None:
+            fused_shots = group_shots[index]
+            geometry_depth, fuse_info = _fuse_batch_depths(fused_shots)
+            fuse_info["group_index"] = index
+            fuse_info["group_ids"] = [sid for sid, _ in fused_shots]
+        elif fuse:
             geometry_depth, fuse_info = _fuse_batch_depths(shots)
-            log.info("→ 融合快拍：%d 帧，去重后 %d 帧，融合无效 %.2f%%",
+        if fuse_info is not None:
+            log.info("→ 融合快拍%s：%d 帧，去重后 %d 帧，融合无效 %.2f%%",
+                     ("（机位 %d）" % index) if group_shots is not None else "",
                      fuse_info["frames"], fuse_info["kept"], fuse_info["invalid_pct"])
             if fuse_info["kept"] < 2:
                 log.warning("→ 融合快拍去重后只剩 %d 帧，结果等同于单帧",
@@ -680,9 +721,9 @@ def locate_grpc(request, context):                   # noqa: ARG001 —— gRPC 
 def capture_mcp(request: Capture_Request) -> Capture_Response:
     """把"此刻最新的 RGB-D"钉住存进服务内存，返回 snapshot_id。
 
-    批量测量的第一步：技能每走完一个观察位就调一次（`label` 只是给人看的记号），
-    六个位走完再调 `locate_batch` 把这一串帧一次送 VLM。最多留 16 帧，超出按 FIFO
-    挤掉最旧的；服务重启后帧就没了。
+    批量测量的第一步：技能在观察位做夹爪开合快拍时逐帧调用（`label` 只是给人看的
+    记号），各机位拍完再调 `locate_batch` 一次送 VLM。最多留 48 帧（4 个机位 × 8 帧
+    还够余量），超出按 FIFO 挤掉最旧的；服务重启后帧就没了。
     """
     result = _capture_impl(request.label)
     return Capture_Response(success=result["success"], message=result["message"],
@@ -710,8 +751,10 @@ def locate_batch_mcp(request: LocateBatch_Request) -> LocateBatch_Response:
     vlm_ms, vlm}`；`best_index` / `snapshot_id` 指出被选中的那一帧。
     一张都没看清时 success=false，不会拿别的帧凑——调用方该如实报"没看到"。
     """
-    result = _locate_batch_impl(request.target, request.snapshot_ids, request.max_images,
-                                fuse=bool(getattr(request, "fuse", False)))
+    result = _locate_batch_impl(
+        request.target, request.snapshot_ids, request.max_images,
+        fuse=bool(getattr(request, "fuse", False)),
+        fuse_groups_text=str(getattr(request, "fuse_groups", "") or ""))
     return LocateBatch_Response(success=result.get("success", False),
                                 message=result.get("message", ""),
                                 result_json=result.get("result_json", "{}"),
@@ -724,8 +767,10 @@ def locate_batch_grpc(request, context):             # noqa: ARG001 —— gRPC 
     """同 locate_batch_mcp，gRPC 传输。"""
     from grasp_geometry_pb2 import LocateBatch_Response as PbLocateBatchResponse
 
-    result = _locate_batch_impl(request.target, request.snapshot_ids, request.max_images,
-                                fuse=bool(getattr(request, "fuse", False)))
+    result = _locate_batch_impl(
+        request.target, request.snapshot_ids, request.max_images,
+        fuse=bool(getattr(request, "fuse", False)),
+        fuse_groups_text=str(getattr(request, "fuse_groups", "") or ""))
     return PbLocateBatchResponse(success=result.get("success", False),
                                  message=result.get("message", ""),
                                  result_json=result.get("result_json", "{}"),
