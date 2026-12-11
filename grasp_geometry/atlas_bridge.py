@@ -506,7 +506,8 @@ def _locate_batch_impl(target: str, snapshot_ids_text: str, max_images: int) -> 
         return _failure("上一次 locate/locate_batch 还没处理完（服务一次只处理一个请求）")
     try:
         started = time.monotonic()
-        images = [shot["rgb"] for _, shot in shots]
+        # 批量检测只看第一张：融合求中心不需要逐帧挑最优框，固定第一帧，省掉多图推理
+        images = [shots[0][1]["rgb"]]
         try:
             found = detector.detect_multi(images)
         except Exception as error:                   # noqa: BLE001 —— 送检失败要如实报
