@@ -34,6 +34,8 @@ import numpy as np
 # ---------------------------------------------------------------- 开关
 
 METHOD = os.environ.get("GRASP_TOPFACE", "geometric").strip().lower()
+# 横向中心的来源：mask_extent = 物体掩码在像平面上的范围中点（新）；top_layer = 顶面层质心（旧）
+CENTER_SOURCE = os.environ.get("GRASP_TOPFACE_CENTER", "mask_extent").strip().lower()
 
 # ---------------------------------------------------------------- 参数（都在原型上扫过）
 RING_INNER_M = 0.010        # 环带：物体边缘往外这么多开始取承托面
@@ -523,7 +525,21 @@ def _estimate_geometric(depth_m, valid_mm, camera_matrix, dist_coeffs, bbox,
     # grasp.plan 又直接拿它跟承托面的高度差当**物体高度**用，矮了就把爪子停高。
     # 所以横向位置用质心、高度抬到物体的最高处。
     centroid_height = float(_height_above(surface, centroid.reshape(1, 3))[0])
-    top_point = centroid + (ceiling - centroid_height) * normal
+    top_point_top_layer = centroid + (ceiling - centroid_height) * normal
+    # 横向中心另取物体掩码在像平面上的范围中点：范围只由物体可见轮廓的两端决定，
+    # 不受点云疏密影响（顶面层质心会被粗端/点更密的一头拉走）。高度仍取 ceiling：
+    # 过顶面点、法线为 normal 的平面与过该像素质心的射线求交。
+    if CENTER_SOURCE == "top_layer":
+        top_point = top_point_top_layer
+    else:
+        mask_pixels = pixels[object_mask]
+        center_px = ((float(mask_pixels[:, 0].min()) + float(mask_pixels[:, 0].max())) / 2.0,
+                     (float(mask_pixels[:, 1].min()) + float(mask_pixels[:, 1].max())) / 2.0)
+        ray = _rays(camera_matrix, dist_coeffs, [center_px])[0]
+        direction = np.array([ray[0], ray[1], 1.0])
+        direction = direction / np.linalg.norm(direction)
+        scale = float(normal @ top_point_top_layer) / float(normal @ direction)
+        top_point = direction * scale
 
     # 长轴：**从这一层自己量**（面内最小外接矩形的长边），不用框给的转角。框那个转角是
     # 检测器猜的，实测框转 15°、轴就跟着转 15°；而闭合方向是垂直于长轴的，轴歪 15° 就是
@@ -569,6 +585,8 @@ def _estimate_geometric(depth_m, valid_mm, camera_matrix, dist_coeffs, bbox,
             "dropped_points": int(raw.sum() - object_mask.sum()),
             "ceiling_mm": round(ceiling * 1000, 2),
             "band_mm": round(band * 1000, 2),
+            "top_point_center": CENTER_SOURCE,
+            "top_point_top_layer": np.round(top_point_top_layer, 6).tolist(),
             "noise_scale_mm": round(float(surface["scale_m"]) * 1000, 2),
             "coeffs": np.round(surface["coeffs"], 4).tolist(),
             "growth": history,
