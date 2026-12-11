@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import shutil
 import threading
 import time
@@ -469,8 +470,47 @@ def _capture_impl(label: str) -> dict:
             "result_json": json.dumps(payload, ensure_ascii=False, default=_json_default)}
 
 
-def _locate_batch_impl(target: str, snapshot_ids_text: str, max_images: int) -> dict:
-    """多帧一次问 VLM，挑出最好的一帧，再对它跑一次深度几何。"""
+_FUSE_MIN_GAP_PCT = 1.5     # 相邻帧无效掩码差小于它 = 同一姿态（指头没动），融进去没意义
+
+
+def _fuse_batch_depths(shots):
+    """同一相机位姿的多帧深度 -> 去重 + 逐像素中值融合。
+
+    指头在深度图里是缺口；各帧指头位置不同，逐像素取中值就把被挡住的地方补回来。
+    先去重：无效掩码和上一张几乎一样的帧直接丢（夹爪命令有延迟，连拍里常有几帧
+    指头根本没动）。返回 (uint16 融合深度, info)。
+    """
+    kept = []
+    dropped = []
+    for snapshot_id, shot in shots:
+        depth = np.asarray(shot["depth"])
+        invalid = depth == 0
+        if kept:
+            gap = float(np.logical_xor(invalid, kept[-1][2]).mean()) * 100.0
+            if gap < _FUSE_MIN_GAP_PCT:
+                dropped.append(snapshot_id)
+                continue
+        kept.append((depth, snapshot_id, invalid))
+    stack = np.stack([item[0].astype(np.float64) for item in kept])
+    valid = stack > 0
+    with np.errstate(invalid="ignore"):
+        median = np.nanmedian(np.where(valid, stack, np.nan), axis=0)
+    fused = np.zeros(stack.shape[1:], dtype=np.uint16)
+    have = valid.sum(axis=0) > 0
+    fused[have] = np.round(median[have]).astype(np.uint16)
+    info = {"frames": len(shots), "kept": len(kept), "dropped": dropped,
+            "invalid_pct": round(100.0 * float((fused == 0).mean()), 3)}
+    return fused, info
+
+
+def _locate_batch_impl(target: str, snapshot_ids_text: str, max_images: int,
+                       fuse: bool = False) -> dict:
+    """多帧一次问 VLM，挑出最好的一帧，再对它跑一次深度几何。
+
+    `fuse=True` 时不走"只量一帧"：把这一串帧（同一相机位姿拍的多帧，见技能的夹爪
+    开合快拍）去重后逐像素取中值，在融合深度上跑几何——指头挡住的地方能在别的帧里
+    补回来。框仍取第一帧的检测结果。
+    """
     config = _state.config
     if config is None or not _state.started:
         return _failure("服务还没初始化（没有收到 CMD_INIT）")
@@ -528,9 +568,23 @@ def _locate_batch_impl(target: str, snapshot_ids_text: str, max_images: int) -> 
 
         index = int(found["index"])
         snapshot_id, shot = shots[index]
+        geometry_depth = shot["depth"]
+        fuse_info = None
+        if fuse:
+            geometry_depth, fuse_info = _fuse_batch_depths(shots)
+            log.info("→ 融合快拍：%d 帧，去重后 %d 帧，融合无效 %.2f%%",
+                     fuse_info["frames"], fuse_info["kept"], fuse_info["invalid_pct"])
+            if fuse_info["kept"] < 2:
+                log.warning("→ 融合快拍去重后只剩 %d 帧，结果等同于单帧",
+                            fuse_info["kept"])
+            if batch_dir:
+                try:
+                    np.save(os.path.join(batch_dir, "fused_depth.npy"), geometry_depth)
+                except Exception as error:           # noqa: BLE001 —— 留档失败不影响测量
+                    log.warning("→ 融合深度落盘失败：%s", error)
         sink: dict = {}
         measured = locate_core(
-            rgb=shot["rgb"], depth=shot["depth"],
+            rgb=shot["rgb"], depth=geometry_depth,
             camera_matrix=np.asarray(config.camera_matrix, dtype=float),
             dist_coeffs=np.asarray(config.dist_coeffs, dtype=float),
             target=target, box=list(found["bbox"]), detector=None,
@@ -548,8 +602,10 @@ def _locate_batch_impl(target: str, snapshot_ids_text: str, max_images: int) -> 
                                  "batch_dir": batch_dir,
                                  "vlm": detector.diagnostics().get("parsed")}
             measured["batch_dir"] = batch_dir
+            if fuse_info is not None:
+                measured["fuse"] = fuse_info
             _save_batch_selected(batch_dir, target, shots, index, found, measured)
-            _write_artifacts(request_id, config, shot["rgb"], shot["depth"], target,
+            _write_artifacts(request_id, config, shot["rgb"], geometry_depth, target,
                              list(found["bbox"]), result=measured, detector=detector)
             log.warning("→ %s 批量选中第 %d 帧（%s）但没量出来：%s（%.0f ms）",
                         request_id, index, snapshot_id, why, elapsed_ms)
@@ -569,8 +625,10 @@ def _locate_batch_impl(target: str, snapshot_ids_text: str, max_images: int) -> 
                             "batch_dir": batch_dir,
                             "vlm": detector.diagnostics().get("parsed")}
         payload["batch_dir"] = batch_dir
+        if fuse_info is not None:
+            payload["fuse"] = fuse_info
         _save_batch_selected(batch_dir, target, shots, index, found, payload)
-        _write_artifacts(request_id, config, shot["rgb"], shot["depth"], target,
+        _write_artifacts(request_id, config, shot["rgb"], geometry_depth, target,
                          list(found["bbox"]), result=payload, detector=detector)
         log.info("→ %s ok（批量 %d 张选中第 %d 帧 %s）顶面=%s 宽=%s 用时=%.0fms",
                  request_id, len(images), index, snapshot_id,
@@ -652,7 +710,8 @@ def locate_batch_mcp(request: LocateBatch_Request) -> LocateBatch_Response:
     vlm_ms, vlm}`；`best_index` / `snapshot_id` 指出被选中的那一帧。
     一张都没看清时 success=false，不会拿别的帧凑——调用方该如实报"没看到"。
     """
-    result = _locate_batch_impl(request.target, request.snapshot_ids, request.max_images)
+    result = _locate_batch_impl(request.target, request.snapshot_ids, request.max_images,
+                                fuse=bool(getattr(request, "fuse", False)))
     return LocateBatch_Response(success=result.get("success", False),
                                 message=result.get("message", ""),
                                 result_json=result.get("result_json", "{}"),
@@ -665,7 +724,8 @@ def locate_batch_grpc(request, context):             # noqa: ARG001 —— gRPC 
     """同 locate_batch_mcp，gRPC 传输。"""
     from grasp_geometry_pb2 import LocateBatch_Response as PbLocateBatchResponse
 
-    result = _locate_batch_impl(request.target, request.snapshot_ids, request.max_images)
+    result = _locate_batch_impl(request.target, request.snapshot_ids, request.max_images,
+                                fuse=bool(getattr(request, "fuse", False)))
     return PbLocateBatchResponse(success=result.get("success", False),
                                  message=result.get("message", ""),
                                  result_json=result.get("result_json", "{}"),
