@@ -333,7 +333,7 @@ class YoloDetector:
             box = max(boxes, key=lambda b: (float(b.get("conf") or 0.0),
                                             float(b.get("w") or 0.0) * float(b.get("h") or 0.0)))
             score = float(box.get("conf") or 0.0) * 1.0 + 1e-6 * float(box["w"]) * float(box["h"])
-            if best is None and index == 3:  # 调试：固定选机位 3
+            if best is None or score > best[0]:
                 best = (score, index, box)
         self.last_result = {"model": "yolo", "endpoint": self.endpoint,
                             "weights": info.get("weights"), "ms": reply.get("ms"),
