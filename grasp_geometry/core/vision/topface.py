@@ -34,8 +34,10 @@ import numpy as np
 # ---------------------------------------------------------------- 开关
 
 METHOD = os.environ.get("GRASP_TOPFACE", "geometric").strip().lower()
-# 横向中心的来源：mask_extent = 物体掩码在像平面上的范围中点（新）；top_layer = 顶面层质心（旧）
-CENTER_SOURCE = os.environ.get("GRASP_TOPFACE_CENTER", "mask_extent").strip().lower()
+# 横向中心的来源：top_layer = 顶面层三维质心（默认）；mask_extent = 物体全景轮廓的像平面中点。
+# 轮廓含侧面，它的像平面中点对应物体中下部；把它按顶面高度投回三维，斜视时会沿视线把中心
+# 拉偏约 半个物体高度×tan(视角)（实测 43° 视角偏 ~2 cm），所以默认不用它。
+CENTER_SOURCE = os.environ.get("GRASP_TOPFACE_CENTER", "top_layer").strip().lower()
 
 # ---------------------------------------------------------------- 参数（都在原型上扫过）
 RING_INNER_M = 0.010        # 环带：物体边缘往外这么多开始取承托面
@@ -526,10 +528,9 @@ def _estimate_geometric(depth_m, valid_mm, camera_matrix, dist_coeffs, bbox,
     # 所以横向位置用质心、高度抬到物体的最高处。
     centroid_height = float(_height_above(surface, centroid.reshape(1, 3))[0])
     top_point_top_layer = centroid + (ceiling - centroid_height) * normal
-    # 横向中心另取物体掩码在像平面上的范围中点：范围只由物体可见轮廓的两端决定，
-    # 不受点云疏密影响（顶面层质心会被粗端/点更密的一头拉走）。高度仍取 ceiling：
-    # 过顶面点、法线为 normal 的平面与过该像素质心的射线求交。
-    if CENTER_SOURCE == "top_layer":
+    # 可选备用：取物体全景轮廓在像平面上的范围中点，再和顶面高度求交。轮廓受透视/遮挡
+    # 影响，斜视时存在高度视差，只能作为对照开关，不作默认。
+    if CENTER_SOURCE != "mask_extent":
         top_point = top_point_top_layer
     else:
         mask_pixels = pixels[object_mask]
