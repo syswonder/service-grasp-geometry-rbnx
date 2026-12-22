@@ -19,5 +19,11 @@ capabilities:
   - name: robonix/service/perception/grasp_geometry/locate
     transport: [mcp, grpc]
     path: capabilities/perception/grasp_geometry/locate.v1.toml
+  - name: robonix/service/perception/grasp_geometry/capture
+    transport: [mcp, grpc]
+    path: capabilities/perception/grasp_geometry/capture.v1.toml
+  - name: robonix/service/perception/grasp_geometry/locate_batch
+    transport: [mcp, grpc]
+    path: capabilities/perception/grasp_geometry/locate_batch.v1.toml
 
 depends: []

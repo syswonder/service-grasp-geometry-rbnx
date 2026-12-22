@@ -51,6 +51,10 @@ class Config:
     dist_coeffs: list[float] = field(default_factory=list)
     frame_id: str = ""
     depth_units_mm: float = 1.0
+    # 只处理相机光轴方向这么远以内的深度点（米）；0 = 不限。
+    # 远景点（地面/墙/桌面远端）先清零，避免把承托面/顶面拟合拖走；
+    # 物体本身超过这个距离直接判失败，不进入抓取。
+    max_range_m: float = 1.5
 
     # 顶面取法
     top_point_source: str = "topface"
@@ -60,6 +64,17 @@ class Config:
     vlm_api_key: str = ""
     vlm_model: str = ""
     vlm_timeout_s: float = 90.0
+
+    # 检测器选择：vlm=只用大模型；yolo=只用本地 YOLO（失败即报错）；
+    # auto=YOLO 优先、没检到再走 VLM（推荐）。YOLO 由本机旁路服务提供，见 scripts/yolo_server.py。
+    detector: str = "auto"
+    yolo_endpoint: str = "http://127.0.0.1:8899"
+    yolo_weights: str = ""
+    yolo_python: str = ""
+    yolo_server_script: str = ""
+    yolo_conf: float = 0.35
+    yolo_imgsz: int = 640
+    yolo_autolabel_dir: str = ""
 
     # 运行时
     frame_stale_s: float = 2.0
@@ -106,6 +121,9 @@ class Config:
         cfg.depth_units_mm = _as_float(raw.get("depth_units_mm", 1.0), "depth_units_mm")
         if cfg.depth_units_mm <= 0:
             raise ValueError("config.depth_units_mm 要 > 0")
+        cfg.max_range_m = _as_float(raw.get("max_range_m", 1.5), "max_range_m")
+        if cfg.max_range_m < 0:
+            raise ValueError("config.max_range_m 要 >= 0（0 = 不限）")
 
         cfg.top_point_source = str(raw.get("top_point_source", "topface") or "topface").strip()
         if cfg.top_point_source not in TOP_POINT_SOURCES:
@@ -118,6 +136,25 @@ class Config:
         cfg.vlm_timeout_s = _as_float(raw.get("vlm_timeout_s", 90.0), "vlm_timeout_s")
         if cfg.vlm_timeout_s <= 0:
             raise ValueError("config.vlm_timeout_s 要 > 0")
+
+        cfg.detector = str(raw.get("detector", "auto") or "auto").strip().lower()
+        if cfg.detector not in ("vlm", "yolo", "auto"):
+            raise ValueError(f"config.detector 只能是 vlm/yolo/auto，收到 {cfg.detector!r}")
+        cfg.yolo_endpoint = str(raw.get("yolo_endpoint", "http://127.0.0.1:8899")
+                                or "http://127.0.0.1:8899").strip()
+        cfg.yolo_weights = str(raw.get("yolo_weights", "") or "").strip()
+        cfg.yolo_python = str(raw.get("yolo_python", "") or "").strip()
+        cfg.yolo_server_script = str(raw.get("yolo_server_script", "") or "").strip()
+        cfg.yolo_conf = _as_float(raw.get("yolo_conf", 0.35), "yolo_conf")
+        if not (0.0 < cfg.yolo_conf < 1.0):
+            raise ValueError("config.yolo_conf 要在 (0,1) 之间")
+        cfg.yolo_imgsz = _as_int(raw.get("yolo_imgsz", 640), "yolo_imgsz")
+        if cfg.yolo_imgsz < 64:
+            raise ValueError("config.yolo_imgsz 要 >= 64")
+        cfg.yolo_autolabel_dir = str(raw.get("yolo_autolabel_dir", "") or "").strip()
+        if cfg.detector in ("yolo", "auto") and not cfg.yolo_weights:
+            log.warning("detector=%s 但 config.yolo_weights 为空：YOLO 不可用，将只用 VLM",
+                        cfg.detector)
         if not box_mode_ready(raw):
             log.warning(
                 "VLM 凭据不全（vlm_base_url/vlm_api_key/vlm_model）："
